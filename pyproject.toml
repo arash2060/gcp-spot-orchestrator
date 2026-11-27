@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcp-spot-orchestrator"
+version = "0.1.0"
+description = "A serverless, file-driven orchestrator for deploying fault-tolerant PyTorch Elastic training clusters on GCP Spot instances."
+readme = "README.md"
+authors = [
+  { name="Biscuit Labs", email="open-source@biscuitlabs.ai" }
+]
+requires-python = ">=3.8"
+dependencies = [
+    "click"
+]
+
+[project.scripts]
+spot-orchestrator = "spot_orchestrator.cli:cli"
