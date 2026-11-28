@@ -102,6 +102,9 @@ def _build_create_cmd(
     disk_size = job.get("disk_size_gb", 500)
     image = job.get("image", DEFAULT_IMAGE)
     image_project = job.get("image_project", project)
+    provisioning_model = str(job.get("provisioning_model", "SPOT")).upper()
+    reservation_affinity = job.get("reservation_affinity")
+    reservation_name = job.get("reservation_name")
 
     cmd = [
         "gcloud", "compute", "instances", "create", instance_name,
@@ -109,24 +112,34 @@ def _build_create_cmd(
         f"--zone={target_zone}",
         f"--machine-type={machine_type}",
         f"--boot-disk-size={disk_size}GB",
-        "--provisioning-model=SPOT",
+        f"--provisioning-model={provisioning_model}",
         "--scopes=https://www.googleapis.com/auth/cloud-platform",
         f"--metadata-from-file=startup-script={startup_script_path}",
         f"--image={image}",
         f"--image-project={image_project}",
     ]
+
+    if provisioning_model != "SPOT":
+        if reservation_name:
+            cmd.extend([
+                "--reservation-affinity=specific",
+                f"--reservation={reservation_name}",
+            ])
+        elif reservation_affinity:
+            cmd.append(f"--reservation-affinity={reservation_affinity}")
+
     has_builtin_gpu = machine_type.startswith(("a2-ultragpu-", "a3-", "g2-"))
     if accel_type and not machine_type.startswith(("a2-ultragpu-", "a3-")):
         cmd.extend([
             f"--accelerator=type={accel_type},count={accel_count}",
             "--maintenance-policy=TERMINATE",
-            "--instance-termination-action=DELETE",
         ])
+        if provisioning_model == "SPOT":
+            cmd.append("--instance-termination-action=DELETE")
     elif has_builtin_gpu:
-        cmd.extend([
-            "--maintenance-policy=TERMINATE",
-            "--instance-termination-action=DELETE",
-        ])
+        cmd.append("--maintenance-policy=TERMINATE")
+        if provisioning_model == "SPOT":
+            cmd.append("--instance-termination-action=DELETE")
     cmd.extend(["--quiet", "--async"])
     return cmd
 

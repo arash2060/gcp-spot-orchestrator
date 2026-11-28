@@ -66,5 +66,23 @@ To stop a job, set `"state": "stopped"` in its JSON and resubmit.
 - **Custom VM images:** specify `"image"` and optional `"image_project"` in the job JSON (`disk_size_gb` must be `>=` the image's disk size).
 - **Tarball / GCS code distribution:** set `"repo_url": ""` to skip `git clone` and fetch your code bundle in `setup_command`.
 
+## Opt-In Reserved / Standard Instance Fallback
+Disabled by default (strictly Spot-only unless `"enabled": true`). When enabled, if a job exceeds `after_spot_failures` consecutive capacity failures or `after_minutes_without_capacity` minutes without running nodes, `SpotDaemon` automatically transitions provisioning to `STANDARD` (on-demand or reserved capacity via GCP `--reservation-affinity`):
+
+```json
+"fallback": {
+    "enabled": true,
+    "provisioning_model": "STANDARD",
+    "reservation_affinity": "any",
+    "reservation_name": null,
+    "after_spot_failures": 5,
+    "after_minutes_without_capacity": 30,
+    "max_nodes": 1,
+    "zones": ["us-central1-a"]
+}
+```
+- Set `"reservation_name": "my-a100-reservation"` to target a specific GCP Compute Engine reservation (`--reservation-affinity=specific --reservation=my-a100-reservation`).
+- Set `"max_nodes"` to cap reserved/standard spend conservatively below your Spot fleet size.
+
 ## AI Agent Skill
 See [`SKILL.md`](SKILL.md) for agent-ready operational instructions covering both `elastic` and `sharded_batch` workflows.

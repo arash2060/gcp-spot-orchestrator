@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gcp-spot-orchestrator"
-version = "0.2.0"
+version = "0.3.0"
 description = "A serverless, file-driven orchestrator for deploying fault-tolerant PyTorch Elastic training clusters and parallel sharded batch inference/evaluation fleets on GCP Spot instances."
 readme = "README.md"
 authors = [

@@ -108,6 +108,79 @@ class SpotDaemon:
                 capture_output=True,
             )
 
+    def _save_job_state(self, gcs_path: str, job: Dict[str, Any]) -> None:
+        tmp_file = f"/tmp/temp_{job['job_id']}.json"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(job, f)
+        subprocess.run(["gcloud", "storage", "cp", tmp_file, gcs_path], capture_output=True)
+
+    @staticmethod
+    def should_activate_fallback(job: Dict[str, Any], now: Optional[float] = None) -> bool:
+        """Returns True iff opt-in reserved/standard fallback is enabled and retry/time thresholds are met."""
+        fb = job.get("fallback") or {}
+        if not fb.get("enabled", False):
+            return False
+        if job.get("_fallback_active"):
+            return True
+
+        failures = int(job.get("_spot_failures", 0))
+        max_retries = fb.get("after_spot_failures")
+        if max_retries is not None and failures >= int(max_retries):
+            return True
+
+        max_minutes = fb.get("after_minutes_without_capacity")
+        waiting_since = job.get("_spot_waiting_since")
+        if max_minutes is not None and waiting_since is not None:
+            cur = time.time() if now is None else now
+            if (cur - float(waiting_since)) >= float(max_minutes) * 60.0:
+                return True
+
+        return False
+
+    @staticmethod
+    def effective_job_for_provisioning(job: Dict[str, Any]) -> Dict[str, Any]:
+        """Returns a provisioning copy of `job` with reserved/standard overrides applied if fallback is active."""
+        eff = dict(job)
+        if not job.get("_fallback_active"):
+            eff.setdefault("provisioning_model", "SPOT")
+            return eff
+
+        fb = job.get("fallback") or {}
+        eff["provisioning_model"] = str(fb.get("provisioning_model", "STANDARD")).upper()
+        if fb.get("reservation_name"):
+            eff["reservation_name"] = fb["reservation_name"]
+        if fb.get("reservation_affinity"):
+            eff["reservation_affinity"] = fb["reservation_affinity"]
+        elif not fb.get("reservation_name"):
+            eff["reservation_affinity"] = "any"
+        if fb.get("machine_type"):
+            eff["machine_type"] = fb["machine_type"]
+        if fb.get("zones"):
+            eff["candidate_zones"] = list(fb["zones"])
+        if fb.get("max_nodes"):
+            eff["max_nodes"] = int(fb["max_nodes"])
+        return eff
+
+    def _record_spot_no_capacity(self, job: Dict[str, Any], now: Optional[float] = None) -> bool:
+        """Records a Spot capacity failure/wait tick and activates fallback if thresholds are crossed."""
+        cur = time.time() if now is None else now
+        job["_spot_failures"] = int(job.get("_spot_failures", 0)) + 1
+        if not job.get("_spot_waiting_since"):
+            job["_spot_waiting_since"] = cur
+        if not job.get("_fallback_active") and self.should_activate_fallback(job, now=cur):
+            job["_fallback_active"] = True
+            fb = job.get("fallback") or {}
+            logger.warning(
+                "[%s] Spot fallback triggered after %d failures / %.1f min wait -> switching to %s (reservation=%s)",
+                job["job_id"],
+                job["_spot_failures"],
+                (cur - float(job["_spot_waiting_since"])) / 60.0,
+                fb.get("provisioning_model", "STANDARD"),
+                fb.get("reservation_name") or fb.get("reservation_affinity", "any"),
+            )
+            return True
+        return False
+
     def _active_shard_indices(self, job_id: str, instances: List[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
         """Maps shard_idx -> active instances for a sharded_batch job."""
         active: Dict[int, List[Dict[str, Any]]] = {}
@@ -158,35 +231,48 @@ class SpotDaemon:
         instances = self.get_train_instances(job_id)
         active_by_shard = self._active_shard_indices(job_id, instances)
         active_count = sum(len(v) for v in active_by_shard.values())
+        incomplete_shards = [idx for idx in range(num_shards) if idx not in done_shards]
+
+        state_changed = False
+        if incomplete_shards and active_count == 0 and job.get("_batch_ever_launched"):
+            self._record_spot_no_capacity(job)
+            state_changed = True
+        elif active_count > 0 and job.get("_spot_waiting_since"):
+            job.pop("_spot_waiting_since", None)
+            state_changed = True
+
+        eff_job = self.effective_job_for_provisioning(job)
+        eff_zones = eff_job.get("candidate_zones") or candidate_zones
+        eff_concurrent = min(max_concurrent, int(eff_job.get("max_nodes", max_concurrent))) if job.get("_fallback_active") else max_concurrent
 
         # Rotate zone offset on every poll so preempted shards automatically retry in fresh zones
         zone_offset = int(job.get("_zone_cursor", 0))
         launched = 0
 
-        for idx in range(num_shards):
-            if idx in done_shards:
-                continue
+        for idx in incomplete_shards:
             if idx in active_by_shard:
                 continue
-            if active_count + launched >= max_concurrent:
+            if active_count + launched >= eff_concurrent:
                 break
-            target_zone = candidate_zones[(idx + zone_offset) % len(candidate_zones)]
+            target_zone = eff_zones[(idx + zone_offset) % len(eff_zones)]
             logger.info(
-                "[%s] Launching sharded_batch worker shard=%d/%d in zone=%s",
+                "[%s] Launching sharded_batch worker shard=%d/%d in zone=%s (model=%s)",
                 job_id,
                 idx,
                 num_shards,
                 target_zone,
+                eff_job.get("provisioning_model", "SPOT"),
             )
-            launch_shard_worker(job, shard_idx=idx, target_zone=target_zone)
+            launch_shard_worker(eff_job, shard_idx=idx, target_zone=target_zone)
             launched += 1
 
         if launched > 0:
-            job["_zone_cursor"] = (zone_offset + 1) % max(1, len(candidate_zones))
-            tmp_file = f"/tmp/temp_{job_id}.json"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(job, f)
-            subprocess.run(["gcloud", "storage", "cp", tmp_file, gcs_path], capture_output=True)
+            job["_batch_ever_launched"] = True
+            job["_zone_cursor"] = (zone_offset + 1) % max(1, len(eff_zones))
+            state_changed = True
+
+        if state_changed:
+            self._save_job_state(gcs_path, job)
 
     def process_job(self, gcs_path: str, job: Dict[str, Any]) -> None:
         job_id = job["job_id"]
@@ -206,9 +292,10 @@ class SpotDaemon:
             self.process_sharded_batch_job(gcs_path, job)
             return
 
-        candidate_zones = job.get("candidate_zones", [job.get("gcp_zone", "us-east1-b")])
+        eff_job = self.effective_job_for_provisioning(job)
+        candidate_zones = eff_job.get("candidate_zones", [job.get("gcp_zone", "us-east1-b")])
         locked_zone = job.get("locked_zone")
-        max_nodes = job.get("max_nodes", 1)
+        max_nodes = eff_job.get("max_nodes", 1)
 
         # If we have a locked zone, just manage that zone
         if locked_zone:
@@ -218,10 +305,12 @@ class SpotDaemon:
                 logger.info("[%s] Locked zone %s lost all nodes. Unlocking and sweeping...", job_id, locked_zone)
                 self.cleanup_all(job_id)
                 job.pop("locked_zone", None)
-                with open("/tmp/temp_job.json", "w", encoding="utf-8") as f:
-                    json.dump(job, f)
-                subprocess.run(["gcloud", "storage", "cp", "/tmp/temp_job.json", gcs_path], capture_output=True)
+                self._record_spot_no_capacity(job)
+                self._save_job_state(gcs_path, job)
             else:
+                if job.get("_spot_waiting_since"):
+                    job.pop("_spot_waiting_since", None)
+                    self._save_job_state(gcs_path, job)
                 if len(running) < max_nodes:
                     needed = max_nodes - len(running)
                     logger.info("[%s] Locked zone %s has %d/%d. Requesting %d more...", job_id, locked_zone, len(running), max_nodes, needed)
@@ -236,7 +325,7 @@ class SpotDaemon:
                                         highest_rank = hr
                                 except Exception:
                                     pass
-                        launch_workers(job, locked_zone, master_ip, current_rank_offset=highest_rank + 1, needed=needed)
+                        launch_workers(eff_job, locked_zone, master_ip, current_rank_offset=highest_rank + 1, needed=needed)
                     else:
                         logger.info("[%s] Master IP not ready yet. Waiting for next polling cycle.", job_id)
                 return
@@ -246,9 +335,21 @@ class SpotDaemon:
         sweep_active = len(all_instances) > 0
 
         if not sweep_active:
-            logger.info("[%s] Initiating Parallel Zone Sweep across %s...", job_id, candidate_zones)
+            if job.get("_sweep_attempted"):
+                # Prior sweep produced zero surviving nodes -> count as a Spot capacity failure
+                self._record_spot_no_capacity(job)
+                eff_job = self.effective_job_for_provisioning(job)
+                candidate_zones = eff_job.get("candidate_zones", candidate_zones)
+            job["_sweep_attempted"] = True
+            self._save_job_state(gcs_path, job)
+            logger.info(
+                "[%s] Initiating Parallel Zone Sweep across %s (model=%s)...",
+                job_id,
+                candidate_zones,
+                eff_job.get("provisioning_model", "SPOT"),
+            )
             for z in candidate_zones:
-                launch_master(job, z)
+                launch_master(eff_job, z)
             return
 
         best_zone = None
@@ -266,19 +367,22 @@ class SpotDaemon:
                     self.cleanup_zone(job_id, z)
 
             job["locked_zone"] = best_zone
-            with open("/tmp/temp_job.json", "w", encoding="utf-8") as f:
-                json.dump(job, f)
-            subprocess.run(["gcloud", "storage", "cp", "/tmp/temp_job.json", gcs_path], capture_output=True)
+            job.pop("_sweep_attempted", None)
+            job.pop("_spot_waiting_since", None)
+            self._save_job_state(gcs_path, job)
 
             needed = max_nodes - 1
             if needed > 0:
                 time.sleep(5)
                 master_ip = self.get_master_ip(job_id, best_zone)
                 if master_ip:
-                    launch_workers(job, best_zone, master_ip, current_rank_offset=1, needed=needed)
+                    launch_workers(eff_job, best_zone, master_ip, current_rank_offset=1, needed=needed)
         else:
             logger.info("[%s] Sweep failed across all zones. Clearing sweep.", job_id)
             self.cleanup_all(job_id)
+            self._record_spot_no_capacity(job)
+            job.pop("_sweep_attempted", None)
+            self._save_job_state(gcs_path, job)
 
     def run(self) -> None:
         logger.info("Starting Centralized Control Plane Orchestrator (Elastic + Sharded Batch Enabled)...")

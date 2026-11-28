@@ -97,3 +97,57 @@ def test_sharded_batch_skips_completed_and_active_shards():
         daemon.process_job("gs://biscuit-orchestrator/jobs/job_ev256m.json", job)
         launched_indices = [call.kwargs["shard_idx"] for call in mock_launch.call_args_list]
         assert launched_indices == [2, 3]
+
+
+def test_reserved_fallback_triggers_and_gcloud_flags():
+    # 1. Disabled by default -> never activates even with high failures and wait time
+    job_off = {"job_id": "t1", "_spot_failures": 99, "_spot_waiting_since": 0.0}
+    assert SpotDaemon.should_activate_fallback(job_off, now=1e9) is False
+
+    # 2. Trigger by retry count
+    job_retry = {
+        "job_id": "t2",
+        "gcp_project": "utterx",
+        "machine_type": "a2-highgpu-1g",
+        "accelerator_type": "nvidia-tesla-a100",
+        "accelerator_count": 1,
+        "max_nodes": 4,
+        "candidate_zones": ["us-central1-a", "us-east1-b"],
+        "fallback": {
+            "enabled": True,
+            "provisioning_model": "STANDARD",
+            "reservation_name": "a100-reserved-pool",
+            "after_spot_failures": 3,
+            "max_nodes": 1,
+            "zones": ["us-central1-a"],
+        },
+        "_spot_failures": 2,
+    }
+    assert SpotDaemon.should_activate_fallback(job_retry, now=1000.0) is False
+    job_retry["_spot_failures"] = 3
+    assert SpotDaemon.should_activate_fallback(job_retry, now=1000.0) is True
+
+    # 3. Trigger by wait duration (minutes)
+    job_time = {
+        "job_id": "t3",
+        "fallback": {"enabled": True, "after_minutes_without_capacity": 15},
+        "_spot_failures": 1,
+        "_spot_waiting_since": 1000.0,
+    }
+    assert SpotDaemon.should_activate_fallback(job_time, now=1000.0 + 14 * 60) is False
+    assert SpotDaemon.should_activate_fallback(job_time, now=1000.0 + 15 * 60) is True
+
+    # 4. Effective provisioning job & gcloud flags for specific reservation
+    job_retry["_fallback_active"] = True
+    eff = SpotDaemon.effective_job_for_provisioning(job_retry)
+    assert eff["provisioning_model"] == "STANDARD"
+    assert eff["max_nodes"] == 1
+    assert eff["candidate_zones"] == ["us-central1-a"]
+
+    cmd = _build_create_cmd(eff, "t2-master-us-central1-a", "us-central1-a", "/tmp/t2.sh")
+    assert "--provisioning-model=STANDARD" in cmd
+    assert "--reservation-affinity=specific" in cmd
+    assert "--reservation=a100-reserved-pool" in cmd
+    assert "--maintenance-policy=TERMINATE" in cmd
+    assert "--instance-termination-action=DELETE" not in cmd
+
