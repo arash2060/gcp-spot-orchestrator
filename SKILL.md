@@ -36,6 +36,22 @@ Use this skill when launching, scaling, debugging, or monitoring GPU workloads o
 - **Boot disk sizing:** `disk_size_gb` MUST be `>=` the source image's `diskSizeGb` (check via `gcloud compute images describe <image> --format="value(diskSizeGb)"`).
 - **Job ID isolation:** keep `job_id` values short and unique (`<job_id>-{master,worker,shard}-*` matching).
 
+## Opt-In Reserved / Standard Instance Fallback
+Fallback is **disabled by default** so jobs never incur non-Spot charges unexpectedly. To configure a backup plan when Spot stock is scarce, add a `fallback` block to any `elastic` or `sharded_batch` job JSON (or pass `--fallback-after-retries` / `--fallback-after-minutes` / `--fallback-reservation` / `--fallback-max-nodes` to `submit-batch`):
+```json
+"fallback": {
+  "enabled": true,
+  "provisioning_model": "STANDARD",
+  "reservation_affinity": "any",
+  "reservation_name": null,
+  "after_spot_failures": 5,
+  "after_minutes_without_capacity": 30,
+  "max_nodes": 1,
+  "zones": ["us-central1-a"]
+}
+```
+- When triggered, `SpotDaemon` persists `_fallback_active: true`, drops Spot-only `--instance-termination-action=DELETE`, switches to `--provisioning-model=STANDARD`, and attaches `--reservation-affinity=specific --reservation=<name>` (or `--reservation-affinity=any`).
+
 ## Common CLI Commands
 ```bash
 # Provision control plane VM & GCS bucket

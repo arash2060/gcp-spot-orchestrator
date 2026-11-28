@@ -78,6 +78,10 @@ def submit(job_file, bucket):
 @click.option("--disk-size-gb", default=2048, type=int)
 @click.option("--shard-artifact-template", default="", help="GCS URI template with {shard_index} and {num_shards}")
 @click.option("--success-artifact-gcs", default="", help="Final merged GCS artifact URI signaling completion")
+@click.option("--fallback-after-retries", default=None, type=int, help="Opt-in: switch to reserved/standard after N Spot failures")
+@click.option("--fallback-after-minutes", default=None, type=float, help="Opt-in: switch to reserved/standard after X minutes without Spot capacity")
+@click.option("--fallback-reservation", default="", help="Optional specific GCP reservation name for fallback")
+@click.option("--fallback-max-nodes", default=None, type=int, help="Optional node cap when fallback activates")
 def submit_batch(
     job_id,
     project,
@@ -93,6 +97,10 @@ def submit_batch(
     disk_size_gb,
     shard_artifact_template,
     success_artifact_gcs,
+    fallback_after_retries,
+    fallback_after_minutes,
+    fallback_reservation,
+    fallback_max_nodes,
 ):
     """Creates and submits a parallel `sharded_batch` inference/evaluation job."""
     job = {
@@ -113,6 +121,16 @@ def submit_batch(
         "success_artifact_gcs": success_artifact_gcs,
         "state": "active",
     }
+    if fallback_after_retries is not None or fallback_after_minutes is not None:
+        job["fallback"] = {
+            "enabled": True,
+            "provisioning_model": "STANDARD",
+            "reservation_affinity": "specific" if fallback_reservation else "any",
+            "reservation_name": fallback_reservation or None,
+            "after_spot_failures": fallback_after_retries,
+            "after_minutes_without_capacity": fallback_after_minutes,
+            "max_nodes": fallback_max_nodes,
+        }
     local_file = f"/tmp/job_{job_id}.json"
     with open(local_file, "w", encoding="utf-8") as f:
         json.dump(job, f, indent=2)
