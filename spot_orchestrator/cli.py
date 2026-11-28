@@ -142,6 +142,109 @@ def submit_batch(
 @cli.command()
 @click.option("--project", required=True, help="GCP Project ID")
 @click.option("--bucket", required=True, help="Orchestrator GCS bucket (gs://...)")
+def reconcile(project, bucket):
+    """Runs a single stateless reconciliation tick locally (or inside a Cloud Run Job)."""
+    import logging
+    from spot_orchestrator.daemon import SpotDaemon
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    daemon = SpotDaemon(bucket_name=bucket.replace("gs://", "").strip("/"), project=project)
+    summary = daemon.reconcile_once()
+    click.echo(json.dumps(summary, indent=2))
+
+
+@cli.command("deploy-serverless")
+@click.option("--project", required=True, help="GCP Project ID")
+@click.option("--bucket", required=True, help="Orchestrator GCS bucket (gs://...)")
+@click.option("--region", default="us-east1", help="GCP Region for Cloud Run & Cloud Scheduler")
+@click.option("--service-name", default="spot-orchestrator", help="Cloud Run service name")
+@click.option("--schedule", default="*/2 * * * *", help="Cloud Scheduler cron schedule")
+@click.option("--source", default=".", help="Path to gcp-spot-orchestrator directory containing Dockerfile")
+def deploy_serverless(project, bucket, region, service_name, schedule, source):
+    """Deploys the stateless Cloud Run reconciler (max-instances=1) + Cloud Scheduler ticker."""
+    bucket_name = bucket.replace("gs://", "").strip("/")
+    bucket_uri = f"gs://{bucket_name}"
+
+    click.echo(f"Enabling Cloud Run, Cloud Build & Cloud Scheduler APIs in {project}...")
+    subprocess.run(
+        [
+            "gcloud", "services", "enable",
+            "run.googleapis.com", "cloudscheduler.googleapis.com", "cloudbuild.googleapis.com",
+            f"--project={project}",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["gcloud", "storage", "buckets", "create", bucket_uri, f"--project={project}", f"--location={region}"],
+        capture_output=True,
+    )
+
+    res = subprocess.run(["gcloud", "projects", "describe", project, "--format=value(projectNumber)"], capture_output=True, text=True, check=True)
+    sa = f"{res.stdout.strip()}-compute@developer.gserviceaccount.com"
+    sa_member = f"serviceAccount:{sa}"
+
+    subprocess.run(["gcloud", "storage", "buckets", "add-iam-policy-binding", bucket_uri, f"--member={sa_member}", "--role=roles/storage.admin", f"--project={project}"], capture_output=True)
+    subprocess.run(["gcloud", "projects", "add-iam-policy-binding", project, f"--member={sa_member}", "--role=roles/compute.instanceAdmin.v1"], capture_output=True)
+    subprocess.run(["gcloud", "projects", "add-iam-policy-binding", project, f"--member={sa_member}", "--role=roles/iam.serviceAccountUser"], capture_output=True)
+    subprocess.run(["gcloud", "projects", "add-iam-policy-binding", project, f"--member={sa_member}", "--role=roles/run.invoker"], capture_output=True)
+
+    click.echo(f"Deploying Cloud Run service '{service_name}' in {region} (max-instances=1, concurrency=1)...")
+    subprocess.run(
+        [
+            "gcloud", "run", "deploy", service_name,
+            f"--source={source}",
+            f"--project={project}",
+            f"--region={region}",
+            f"--service-account={sa}",
+            "--max-instances=1",
+            "--concurrency=1",
+            "--memory=512Mi",
+            "--timeout=300",
+            "--no-allow-unauthenticated",
+            f"--set-env-vars=ORCHESTRATOR_BUCKET={bucket_name},GCP_PROJECT={project}",
+            "--quiet",
+        ],
+        check=True,
+    )
+
+    url = subprocess.check_output(
+        [
+            "gcloud", "run", "services", "describe", service_name,
+            f"--project={project}", f"--region={region}", "--format=value(status.url)",
+        ],
+        text=True,
+    ).strip()
+
+    scheduler_job = f"{service_name}-tick"
+    reconcile_url = f"{url.rstrip('/')}/reconcile"
+    click.echo(f"Configuring Cloud Scheduler job '{scheduler_job}' ({schedule}) -> {reconcile_url}")
+    update_res = subprocess.run(
+        [
+            "gcloud", "scheduler", "jobs", "update", "http", scheduler_job,
+            f"--project={project}", f"--location={region}",
+            f"--schedule={schedule}", f"--uri={reconcile_url}",
+            "--http-method=POST", f"--oidc-service-account-email={sa}",
+            f"--oidc-token-audience={url}",
+        ],
+        capture_output=True,
+    )
+    if update_res.returncode != 0:
+        subprocess.run(
+            [
+                "gcloud", "scheduler", "jobs", "create", "http", scheduler_job,
+                f"--project={project}", f"--location={region}",
+                f"--schedule={schedule}", f"--uri={reconcile_url}",
+                "--http-method=POST", f"--oidc-service-account-email={sa}",
+                f"--oidc-token-audience={url}",
+            ],
+            check=True,
+        )
+    click.echo(f"Serverless Spot Orchestrator live! Endpoint: {reconcile_url} (cron: {schedule})")
+
+
+@cli.command()
+@click.option("--project", required=True, help="GCP Project ID")
+@click.option("--bucket", required=True, help="Orchestrator GCS bucket (gs://...)")
 def status(project, bucket):
     """Displays queued jobs and currently running Spot instances."""
     click.echo("=== QUEUED JOBS ===")

@@ -7,8 +7,24 @@ A serverless, file-driven orchestrator for deploying fault-tolerant **PyTorch El
 pip install gcp-spot-orchestrator
 ```
 
-## Setup
-Deploy the centralized control plane (a lightweight `e2-micro` VM) to your GCP project:
+## Control Plane Setup (Choose Serverless OR `e2-micro` VM)
+
+### Option A: Serverless (Recommended — Cloud Run + Cloud Scheduler)
+Scale-to-zero stateless reconciliation woken every 2 minutes by Cloud Scheduler (`--max-instances=1 --concurrency=1` prevents overlapping ticks; survives multi-hour Spot droughts at ~$0/mo in GCP free tier):
+```bash
+spot-orchestrator deploy-serverless \
+  --project my-gcp-project \
+  --bucket gs://my-orchestrator-bucket \
+  --region us-east1 \
+  --schedule "*/2 * * * *"
+```
+You can also trigger a single stateless tick manually from any machine or CI runner:
+```bash
+spot-orchestrator reconcile --project my-gcp-project --bucket gs://my-orchestrator-bucket
+```
+
+### Option B: Always-On `e2-micro` VM
+Deploy a lightweight `e2-micro` VM polling GCS continuously:
 ```bash
 spot-orchestrator setup --project my-gcp-project --bucket gs://my-orchestrator-bucket
 ```
