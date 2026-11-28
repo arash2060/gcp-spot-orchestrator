@@ -1,127 +1,171 @@
-import subprocess
-import time
 import logging
+import subprocess
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("spot_orchestrator.provision")
 
-def generate_worker_script(job, rank, master_ip):
-    resolve_master = ""
-    if master_ip == "self_lookup":
-        resolve_master = "MASTER_ADDR=\x24(curl -s -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/ip')"
-        master_ip_var = "$MASTER_ADDR"
-    else:
-        master_ip_var = master_ip
+DEFAULT_IMAGE = "pi05-train-env-20261107"
 
-    git_url = job["repo_url"]
-    if job.get("github_token_env"):
+
+def generate_worker_script(
+    job: Dict[str, Any],
+    rank: int,
+    master_ip: Optional[str] = None,
+) -> str:
+    """Generates a self-terminating Spot VM startup script for elastic or sharded_batch jobs."""
+    mode = job.get("mode", "elastic")
+    num_workers = int(job.get("num_shards") or job.get("max_nodes", 1))
+
+    resolve_master = ""
+    master_ip_var = ""
+    if mode == "elastic":
+        if master_ip == "self_lookup":
+            resolve_master = (
+                "MASTER_ADDR=$(curl -s -H 'Metadata-Flavor: Google' "
+                "'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/ip')"
+            )
+            master_ip_var = "$MASTER_ADDR"
+        else:
+            master_ip_var = master_ip or ""
+
+    git_url = job.get("repo_url") or ""
+    if git_url and job.get("github_token_env"):
         git_url = git_url.replace("https://", "https://$" + job["github_token_env"] + "@")
 
+    clone_block = f'echo "Cloning repository..."\ngit clone {git_url} .' if git_url else 'echo "Skipping git clone (no repo_url)."'
     setup_cmd = job.get("setup_command", "pip install -r requirements.txt")
     run_cmd = job["run_command"]
-    max_duration = job.get("max_duration_seconds", 86400)
+    max_duration = int(job.get("max_duration_seconds", 86400))
+    log_name = f"shard-{rank}.log" if mode == "sharded_batch" else f"worker-{rank}.log"
 
-    script = f"""#!/bin/bash
+    elastic_env = ""
+    if mode == "elastic":
+        elastic_env = (
+            f"{resolve_master}\n"
+            f'export MASTER_ADDR="{master_ip_var}"\n'
+            "export MASTER_PORT=29500\n"
+            "export NCCL_SOCKET_IFNAME=ens4\n"
+        )
+
+    return f"""#!/bin/bash
 exec > /var/log/spot_job.log 2>&1
-echo "=== Starting Elastic Node [Job: {job['job_id']} | Rank: {rank}] ==="
+echo "=== Starting Spot Node [Job: {job['job_id']} | Mode: {mode} | Index: {rank}/{num_workers}] ==="
 
-INSTANCE=\x24(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name")
-ZONE=\x24(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/zone" | cut -d/ -f4)
+INSTANCE=$(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/name")
+ZONE=$(curl -s -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/zone" | cut -d/ -f4)
 
 finish() {{
   echo "=== Job exiting ==="
-  gcloud storage cp /var/log/spot_job.log {job['gcs_bucket']}/logs/{job['job_id']}/worker-{rank}.log || true
-  gcloud compute instances delete "\x24INSTANCE" --zone="\x24ZONE" --quiet || shutdown -h now
+  gcloud storage cp /var/log/spot_job.log {job['gcs_bucket']}/logs/{job['job_id']}/{log_name} || true
+  gcloud compute instances delete "$INSTANCE" --zone="$ZONE" --quiet || shutdown -h now
 }}
 trap finish EXIT
 
 (
   sleep {max_duration}
-  gcloud compute instances delete "\x24INSTANCE" --zone="\x24ZONE" --quiet || shutdown -h now
+  gcloud compute instances delete "$INSTANCE" --zone="$ZONE" --quiet || shutdown -h now
 ) &
 
-export PATH="/root/.local/bin:\x24PATH"
+export PATH="/root/.local/bin:$PATH"
 
 mkdir -p /opt/job
 cd /opt/job
 
-echo "Cloning repository..."
-git clone {git_url} .
+{clone_block}
 
 echo "Running setup command..."
 {setup_cmd}
 
-{resolve_master}
-export MASTER_ADDR="{master_ip_var}"
-export MASTER_PORT=29500
+export JOB_ID="{job['job_id']}"
+export JOB_MODE="{mode}"
 export NODE_RANK={rank}
-export NCCL_SOCKET_IFNAME=ens4
-
+export WORKER_INDEX={rank}
+export SHARD_INDEX={rank}
+export NUM_WORKERS={num_workers}
+export NUM_SHARDS={num_workers}
+{elastic_env}
 echo "Executing payload..."
 {run_cmd}
 """
-    return script
 
-def launch_master(job, target_zone):
-    job_id = job["job_id"]
+
+def _build_create_cmd(
+    job: Dict[str, Any],
+    instance_name: str,
+    target_zone: str,
+    startup_script_path: str,
+) -> list[str]:
     project = job["gcp_project"]
     machine_type = job["machine_type"]
     accel_type = job.get("accelerator_type")
     accel_count = job.get("accelerator_count", 0)
     disk_size = job.get("disk_size_gb", 500)
-    
-    master_name = f"{job_id}-master-{target_zone}"
-    master_script = generate_worker_script(job, rank=0, master_ip="self_lookup")
-    w_path = f"/tmp/{master_name}.sh"
-    with open(w_path, "w") as f: f.write(master_script)
-        
-    cmd_master = [
-        "gcloud", "compute", "instances", "create", master_name,
-        f"--project={project}", f"--zone={target_zone}", f"--machine-type={machine_type}",
-        f"--boot-disk-size={disk_size}GB", "--provisioning-model=SPOT",
+    image = job.get("image", DEFAULT_IMAGE)
+    image_project = job.get("image_project", project)
+
+    cmd = [
+        "gcloud", "compute", "instances", "create", instance_name,
+        f"--project={project}",
+        f"--zone={target_zone}",
+        f"--machine-type={machine_type}",
+        f"--boot-disk-size={disk_size}GB",
+        "--provisioning-model=SPOT",
         "--scopes=https://www.googleapis.com/auth/cloud-platform",
-        f"--metadata-from-file=startup-script={w_path}",
-        "--quiet", "--async"
+        f"--metadata-from-file=startup-script={startup_script_path}",
+        f"--image={image}",
+        f"--image-project={image_project}",
     ]
-    if accel_type:
-        cmd_master.insert(-2, f"--accelerator=type={accel_type},count={accel_count}")
-        cmd_master.insert(-2, "--maintenance-policy=TERMINATE")
-        cmd_master.insert(-2, "--instance-termination-action=DELETE")
-    
-    # Must specify the image
-    cmd_master.insert(-2, "--image=pi05-train-env-20261107")
-    cmd_master.insert(-2, f"--image-project={project}")
-    
-    subprocess.run(cmd_master, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    has_builtin_gpu = machine_type.startswith(("a2-ultragpu-", "a3-", "g2-"))
+    if accel_type and not machine_type.startswith(("a2-ultragpu-", "a3-")):
+        cmd.extend([
+            f"--accelerator=type={accel_type},count={accel_count}",
+            "--maintenance-policy=TERMINATE",
+            "--instance-termination-action=DELETE",
+        ])
+    elif has_builtin_gpu:
+        cmd.extend([
+            "--maintenance-policy=TERMINATE",
+            "--instance-termination-action=DELETE",
+        ])
+    cmd.extend(["--quiet", "--async"])
+    return cmd
 
-def launch_workers(job, target_zone, master_ip, current_rank_offset, needed):
-    job_id = job["job_id"]
-    project = job["gcp_project"]
-    machine_type = job["machine_type"]
-    accel_type = job.get("accelerator_type")
-    accel_count = job.get("accelerator_count", 0)
-    disk_size = job.get("disk_size_gb", 500)
-    
+
+def launch_master(job: Dict[str, Any], target_zone: str) -> None:
+    master_name = f"{job['job_id']}-master-{target_zone}"
+    script = generate_worker_script(job, rank=0, master_ip="self_lookup")
+    w_path = f"/tmp/{master_name}.sh"
+    with open(w_path, "w", encoding="utf-8") as f:
+        f.write(script)
+    cmd = _build_create_cmd(job, master_name, target_zone, w_path)
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def launch_workers(
+    job: Dict[str, Any],
+    target_zone: str,
+    master_ip: str,
+    current_rank_offset: int,
+    needed: int,
+) -> None:
     for i in range(needed):
         rank = current_rank_offset + i
-        worker_name = f"{job_id}-worker-{rank}-{target_zone}"
-        script = generate_worker_script(job, rank, master_ip)
+        worker_name = f"{job['job_id']}-worker-{rank}-{target_zone}"
+        script = generate_worker_script(job, rank=rank, master_ip=master_ip)
         wp = f"/tmp/{worker_name}.sh"
-        with open(wp, "w") as f: f.write(script)
-        
-        cmd_w = [
-            "gcloud", "compute", "instances", "create", worker_name,
-            f"--project={project}", f"--zone={target_zone}", f"--machine-type={machine_type}",
-            f"--boot-disk-size={disk_size}GB", "--provisioning-model=SPOT",
-            "--scopes=https://www.googleapis.com/auth/cloud-platform",
-            f"--metadata-from-file=startup-script={wp}",
-            "--quiet", "--async"
-        ]
-        if accel_type:
-            cmd_w.insert(-2, f"--accelerator=type={accel_type},count={accel_count}")
-            cmd_w.insert(-2, "--maintenance-policy=TERMINATE")
-            cmd_w.insert(-2, "--instance-termination-action=DELETE")
-            
-        cmd_w.insert(-2, "--image=pi05-train-env-20261107")
-        cmd_w.insert(-2, f"--image-project={project}")
-        
-        subprocess.run(cmd_w, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(wp, "w", encoding="utf-8") as f:
+            f.write(script)
+        cmd = _build_create_cmd(job, worker_name, target_zone, wp)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def launch_shard_worker(job: Dict[str, Any], shard_idx: int, target_zone: str) -> str:
+    """Launches an independent Spot worker for a single shard in `sharded_batch` mode."""
+    worker_name = f"{job['job_id']}-shard-{shard_idx}-{target_zone}"
+    script = generate_worker_script(job, rank=shard_idx, master_ip=None)
+    wp = f"/tmp/{worker_name}.sh"
+    with open(wp, "w", encoding="utf-8") as f:
+        f.write(script)
+    cmd = _build_create_cmd(job, worker_name, target_zone, wp)
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return worker_name
