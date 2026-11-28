@@ -151,3 +151,60 @@ def test_reserved_fallback_triggers_and_gcloud_flags():
     assert "--maintenance-policy=TERMINATE" in cmd
     assert "--instance-termination-action=DELETE" not in cmd
 
+
+def test_reconcile_once_async_cleanup_and_serverless_http():
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from spot_orchestrator.server import create_handler
+
+    daemon = SpotDaemon("biscuit-orchestrator", "utterx")
+
+    # Verify cleanup_all groups instances by zone and passes --async
+    fake_insts = [
+        {"name": "j1-master-us-east1-b", "zone": "projects/utterx/zones/us-east1-b"},
+        {"name": "j1-worker-1-us-east1-b", "zone": "projects/utterx/zones/us-east1-b"},
+        {"name": "j1-master-us-central1-a", "zone": "projects/utterx/zones/us-central1-a"},
+    ]
+    with (
+        patch.object(daemon, "get_train_instances", return_value=fake_insts),
+        patch("subprocess.run") as mock_run,
+    ):
+        daemon.cleanup_all("j1")
+        assert mock_run.call_count == 2
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        assert all("--async" in c for c in cmds)
+        east_cmd = [c for c in cmds if "--zone=us-east1-b" in c][0]
+        assert "j1-master-us-east1-b" in east_cmd and "j1-worker-1-us-east1-b" in east_cmd
+
+    # Verify reconcile_once isolates per-job errors and returns structured summary
+    with (
+        patch.object(daemon, "get_active_jobs", return_value=[("gs://b/a.json", {"job_id": "a"}), ("gs://b/b.json", {"job_id": "b"})]),
+        patch.object(daemon, "process_job", side_effect=[None, RuntimeError("boom")]),
+    ):
+        summary = daemon.reconcile_once()
+        assert summary["jobs_processed"] == 2
+        assert summary["results"]["a"] == "ok"
+        assert "error: boom" in summary["results"]["b"]
+
+    # Verify Cloud Run HTTP handler (/healthz and POST /reconcile)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(lambda: {"jobs_processed": 1, "results": {"x": "ok"}}))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz") as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["status"] == "ok"
+
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/reconcile", method="POST", data=b"")
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read())
+            assert body["status"] == "ok"
+            assert body["jobs_processed"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+

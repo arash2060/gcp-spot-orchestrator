@@ -8,10 +8,12 @@ description: Deploy and operate fault-tolerant PyTorch Elastic training clusters
 Use this skill when launching, scaling, debugging, or monitoring GPU workloads on GCP Spot instances via `gcp-spot-orchestrator`.
 
 ## Architecture
-- **Control Plane (`e2-micro` VM):** runs `SpotDaemon(bucket, project, poll_interval)` continuously polling `gs://<bucket>/jobs/*.json`.
-- **Job Queue:** declarative JSON files in `gs://<bucket>/jobs/`.
+- **Control Plane (Stateless — Serverless OR `e2-micro`):**
+  - **Serverless (recommended):** Cloud Run service (`spot_orchestrator.server`, `--max-instances=1 --concurrency=1`) invoked every 1–2 minutes by Cloud Scheduler (`POST /reconcile`), running `SpotDaemon.reconcile_once()` with non-blocking async VM creates/deletes and scaling to zero between ticks. Survives multi-hour Spot stockouts with zero timeout risk.
+  - **Always-On VM:** `e2-micro` running `SpotDaemon(bucket, project, poll_interval).run()`.
+- **Job Queue & State:** declarative JSON files in `gs://<bucket>/jobs/` (100% of state lives in GCS + GCE API, not in local memory).
 - **Logs:** every Spot VM traps `EXIT` and uploads `/var/log/spot_job.log` to `gs://<bucket>/logs/<job_id>/{worker,shard}-<idx>.log` before self-deleting.
-- **Auto-Termination:** once `success_artifact_gcs` exists in GCS (or `"state": "stopped"`), `SpotDaemon` deletes all remaining nodes for that `job_id`.
+- **Auto-Termination:** once `success_artifact_gcs` exists in GCS (or `"state": "stopped"`), `SpotDaemon` fires async batched deletes for all remaining nodes.
 
 ## Supported Modes
 
@@ -54,8 +56,14 @@ Fallback is **disabled by default** so jobs never incur non-Spot charges unexpec
 
 ## Common CLI Commands
 ```bash
-# Provision control plane VM & GCS bucket
+# Option A (Serverless): Deploy Cloud Run reconciler + Cloud Scheduler cron
+spot-orchestrator deploy-serverless --project <project> --bucket gs://<bucket> --region us-east1 --schedule "*/2 * * * *"
+
+# Option B (VM): Provision e2-micro control plane VM & GCS bucket
 spot-orchestrator setup --project <project> --bucket gs://<bucket> --zone us-east1-b
+
+# Run one stateless reconciliation tick immediately
+spot-orchestrator reconcile --project <project> --bucket gs://<bucket>
 
 # Submit an elastic training job JSON
 spot-orchestrator submit job_train.json --bucket gs://<bucket>

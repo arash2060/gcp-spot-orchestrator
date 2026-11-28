@@ -84,26 +84,30 @@ class SpotDaemon:
         return self.gcs_exists(artifact_path)
 
     def cleanup_all(self, job_id: str) -> None:
-        logger.info("[%s] Cleaning up ALL stranded nodes...", job_id)
+        logger.info("[%s] Cleaning up ALL stranded nodes (async)...", job_id)
         instances = self.get_train_instances(job_id)
+        by_zone: Dict[str, List[str]] = {}
         for i in instances:
             zone = i["zone"].split("/")[-1]
+            by_zone.setdefault(zone, []).append(i["name"])
+        for zone, names in by_zone.items():
             subprocess.run(
                 [
-                    "gcloud", "compute", "instances", "delete", i["name"],
-                    f"--zone={zone}", "--quiet", f"--project={self.project}",
+                    "gcloud", "compute", "instances", "delete", *names,
+                    f"--zone={zone}", "--quiet", "--async", f"--project={self.project}",
                 ],
                 capture_output=True,
             )
 
     def cleanup_zone(self, job_id: str, zone: str) -> None:
-        logger.info("[%s] Cleaning up losing zone %s...", job_id, zone)
+        logger.info("[%s] Cleaning up losing zone %s (async)...", job_id, zone)
         instances = self.get_train_instances(job_id, zone)
-        for i in instances:
+        names = [i["name"] for i in instances]
+        if names:
             subprocess.run(
                 [
-                    "gcloud", "compute", "instances", "delete", i["name"],
-                    f"--zone={zone}", "--quiet", f"--project={self.project}",
+                    "gcloud", "compute", "instances", "delete", *names,
+                    f"--zone={zone}", "--quiet", "--async", f"--project={self.project}",
                 ],
                 capture_output=True,
             )
@@ -373,7 +377,6 @@ class SpotDaemon:
 
             needed = max_nodes - 1
             if needed > 0:
-                time.sleep(5)
                 master_ip = self.get_master_ip(job_id, best_zone)
                 if master_ip:
                     launch_workers(eff_job, best_zone, master_ip, current_rank_offset=1, needed=needed)
@@ -384,15 +387,31 @@ class SpotDaemon:
             job.pop("_sweep_attempted", None)
             self._save_job_state(gcs_path, job)
 
+    def reconcile_once(self) -> Dict[str, Any]:
+        """Executes a single stateless reconciliation tick across all queued jobs (serverless-safe)."""
+        t0 = time.time()
+        jobs = self.get_active_jobs()
+        results: Dict[str, str] = {}
+        if not jobs:
+            logger.info("No active jobs found in queue.")
+        for path, job in jobs:
+            job_id = str(job.get("job_id", "unknown"))
+            try:
+                self.process_job(path, job)
+                results[job_id] = "ok"
+            except Exception as e:
+                logger.error("Error processing job %s: %s", job_id, e)
+                results[job_id] = f"error: {e}"
+        return {
+            "bucket": self.bucket,
+            "project": self.project,
+            "jobs_processed": len(jobs),
+            "results": results,
+            "duration_s": round(time.time() - t0, 3),
+        }
+
     def run(self) -> None:
         logger.info("Starting Centralized Control Plane Orchestrator (Elastic + Sharded Batch Enabled)...")
         while True:
-            jobs = self.get_active_jobs()
-            if not jobs:
-                logger.info("No active jobs found in queue. Sleeping...")
-            for path, job in jobs:
-                try:
-                    self.process_job(path, job)
-                except Exception as e:
-                    logger.error("Error processing job %s: %s", job.get("job_id", "unknown"), e)
+            self.reconcile_once()
             time.sleep(self.poll_interval)
