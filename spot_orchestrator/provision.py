@@ -44,7 +44,8 @@ def generate_worker_script(
             f"{resolve_master}\n"
             f'export MASTER_ADDR="{master_ip_var}"\n'
             "export MASTER_PORT=29500\n"
-            "export NCCL_SOCKET_IFNAME=ens4\n"
+            'export NCCL_SOCKET_IFNAME=$(ip -o -4 route show to default | awk \'{print $5}\' | head -n1)\n'
+            'export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-lo}"\n'
         )
 
     return f"""#!/bin/bash
