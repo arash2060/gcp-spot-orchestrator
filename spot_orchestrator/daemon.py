@@ -248,29 +248,78 @@ class SpotDaemon:
         eff_job = self.effective_job_for_provisioning(job)
         eff_zones = eff_job.get("candidate_zones") or candidate_zones
         eff_concurrent = min(max_concurrent, int(eff_job.get("max_nodes", max_concurrent))) if job.get("_fallback_active") else max_concurrent
+        sweep_fanout = int(job.get("sweep_fanout") or min(4, len(eff_zones)))
+        use_sweep = bool(job.get("sweep_zones", True)) and len(eff_zones) > 1
 
-        # Rotate zone offset on every poll so preempted shards automatically retry in fresh zones
+        # 1. Deduplicate any shard that won in multiple zones during a parallel sweep
+        for idx, inst_list in list(active_by_shard.items()):
+            if len(inst_list) <= 1:
+                continue
+            # Prefer RUNNING over STAGING/PROVISIONING, then earliest creationTimestamp
+            ordered = sorted(
+                inst_list,
+                key=lambda x: (0 if x.get("status") == "RUNNING" else 1, x.get("creationTimestamp", "")),
+            )
+            winner = ordered[0]
+            losers = ordered[1:]
+            logger.info(
+                "[%s] Shard %d won in %s; asynchronously deleting %d duplicate zone probe(s).",
+                job_id,
+                idx,
+                winner["zone"].split("/")[-1],
+                len(losers),
+            )
+            by_zone: Dict[str, List[str]] = {}
+            for loser in losers:
+                z = loser["zone"].split("/")[-1]
+                by_zone.setdefault(z, []).append(loser["name"])
+            for z, names in by_zone.items():
+                subprocess.run(
+                    [
+                        "gcloud", "compute", "instances", "delete", *names,
+                        f"--zone={z}", "--quiet", "--async", f"--project={self.project}",
+                    ],
+                    capture_output=True,
+                )
+            active_by_shard[idx] = [winner]
+
+        active_shards_count = len(active_by_shard)
         zone_offset = int(job.get("_zone_cursor", 0))
-        launched = 0
+        launched_shards = 0
 
         for idx in incomplete_shards:
             if idx in active_by_shard:
                 continue
-            if active_count + launched >= eff_concurrent:
+            if active_shards_count + launched_shards >= eff_concurrent:
                 break
-            target_zone = eff_zones[(idx + zone_offset) % len(eff_zones)]
-            logger.info(
-                "[%s] Launching sharded_batch worker shard=%d/%d in zone=%s (model=%s)",
-                job_id,
-                idx,
-                num_shards,
-                target_zone,
-                eff_job.get("provisioning_model", "SPOT"),
-            )
-            launch_shard_worker(eff_job, shard_idx=idx, target_zone=target_zone)
-            launched += 1
+            if use_sweep:
+                # Race up to `sweep_fanout` zones in parallel for this shard
+                probe_zones = [eff_zones[(idx + zone_offset + k) % len(eff_zones)] for k in range(sweep_fanout)]
+                probe_zones = list(dict.fromkeys(probe_zones))
+                logger.info(
+                    "[%s] Parallel Zone Sweep for sharded_batch shard=%d/%d across %s (model=%s)",
+                    job_id,
+                    idx,
+                    num_shards,
+                    probe_zones,
+                    eff_job.get("provisioning_model", "SPOT"),
+                )
+                for tz in probe_zones:
+                    launch_shard_worker(eff_job, shard_idx=idx, target_zone=tz)
+            else:
+                target_zone = eff_zones[(idx + zone_offset) % len(eff_zones)]
+                logger.info(
+                    "[%s] Launching sharded_batch worker shard=%d/%d in zone=%s (model=%s)",
+                    job_id,
+                    idx,
+                    num_shards,
+                    target_zone,
+                    eff_job.get("provisioning_model", "SPOT"),
+                )
+                launch_shard_worker(eff_job, shard_idx=idx, target_zone=target_zone)
+            launched_shards += 1
 
-        if launched > 0:
+        if launched_shards > 0:
             job["_batch_ever_launched"] = True
             job["_zone_cursor"] = (zone_offset + 1) % max(1, len(eff_zones))
             state_changed = True

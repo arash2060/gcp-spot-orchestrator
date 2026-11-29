@@ -95,8 +95,27 @@ def test_sharded_batch_skips_completed_and_active_shards():
         patch("subprocess.run", return_value=MagicMock(returncode=0)),
     ):
         daemon.process_job("gs://biscuit-orchestrator/jobs/job_ev256m.json", job)
-        launched_indices = [call.kwargs["shard_idx"] for call in mock_launch.call_args_list]
-        assert launched_indices == [2, 3]
+        # With 2 candidate zones and default sweep_zones=True, shards 2 & 3 each probe both zones in parallel
+        launched_pairs = [(c.kwargs["shard_idx"], c.kwargs["target_zone"]) for c in mock_launch.call_args_list]
+        assert {idx for idx, _ in launched_pairs} == {2, 3}
+        assert len(launched_pairs) == 4
+
+    # Verify duplicate zone winners for a shard keep RUNNING/earliest and async-delete the loser
+    dup_instances = [
+        {"name": "ev256m-shard-2-us-east1-c", "zone": "projects/utterx/zones/us-east1-c", "status": "RUNNING", "creationTimestamp": "2026-11-29T01:00:00Z"},
+        {"name": "ev256m-shard-2-us-west1-b", "zone": "projects/utterx/zones/us-west1-b", "status": "STAGING", "creationTimestamp": "2026-11-29T01:00:05Z"},
+    ]
+    with (
+        patch.object(daemon, "gcs_exists", return_value=False),
+        patch.object(daemon, "get_train_instances", return_value=dup_instances),
+        patch("spot_orchestrator.daemon.launch_shard_worker"),
+        patch("subprocess.run", return_value=MagicMock(returncode=0)) as mock_run,
+    ):
+        daemon.process_job("gs://biscuit-orchestrator/jobs/job_ev256m.json", dict(job, num_shards=3))
+        del_cmds = [c.args[0] for c in mock_run.call_args_list if "delete" in c.args[0]]
+        assert len(del_cmds) == 1
+        assert "ev256m-shard-2-us-west1-b" in del_cmds[0]
+        assert "--async" in del_cmds[0]
 
 
 def test_reserved_fallback_triggers_and_gcloud_flags():
